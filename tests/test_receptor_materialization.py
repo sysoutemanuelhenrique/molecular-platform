@@ -1951,33 +1951,42 @@ _IDENTITY_BASIS_HASH_SEED_ORACLES = {
     # adds the piece that one, never checked against a repeated
     # in-process construction (same PYTHONHASHSEED, same dict/set visit
     # order both times - proving nothing about hash-seed independence).
+    # FR-06 (focal residual corrections 20261129, N-A): deliberately
+    # re-pinned after ConnectionDecision.row_key moved to the canonical
+    # `_struct_conn` category namespace (the same one CategoryDecision
+    # already used). Derived independently of the code under test: the
+    # parent's (2410e122) own PlanBinding/ConnectionDecision dumps with
+    # ONLY row_key replaced by a hand-written H envelope
+    # (category='_struct_conn', ordinal 0, tokens [{id,c1}]), then
+    # connection_decisions_key and plan_key re-hashed by hand. Previous
+    # values are recorded in the governance report, not here.
     "T021-164": (
-        "8b90399dfd7314a14e04e25e78cdbeb9310421f68868c84e01e268abd3db3cbc",
-        "cddb02770b4f65e7563dabaacc5ea48a5ca5562f56dc99c228ce56c401f097ad",
+        "0d1e4ec46864ae6898979998e17d6a75a83c120901cea3b45710a513cebd4add",
+        "6b68da115ca34d84c54e966957af0ec343e8962c3150c8c21f3c53aa805508d6",
     ),
     "T021-166": (
-        "f0f2ffe095e89d79665302ab034750a98cc08df80c80a4310040ceb9adcdd5cd",
-        "336f7b930115e58c1019a0dce35ddd2fd9caa29b577b4c552cc58eff5d6ebce1",
+        "909f3a7f2d9bbdf1d6e868ece3dc64723be34e1e9bcb735cd4f7eefde2ff5da8",
+        "3751e07232124157a54a13cca4874cbca70f4eda4b2e9968a08cfd5d49346611",
     ),
     "T021-168": (
-        "85d884ce06c38f064aaa9ff1f102892dcd6f8c6eac34f9091648b0e2d95e500e",
-        "96c9cd3548aa4a9821cfbf1e418a9aef32bacb64d1c6b74e4355ced143c407e5",
+        "0179a0efd637d81c0025145107c359614e4c42aec153ecd8e7f6b8b773b7028c",
+        "a08fd8ce24f2c3dd5aa696c0554acf99cccdb586b51ad7fed46098988de9e8b0",
     ),
     "T021-169": (
-        "d67189a9628daa11c34ddc549edc05eab942fb21f9142a90c7e59d26cd77dd2f",
-        "d6ee379d70dd3a5e9c68c878973a16c42447a1642099006d4918d15f9171f27b",
+        "2df4b6685880a744fd5172bb88658c98f4be36be446fe1182b49726b599b21aa",
+        "1137f12a4698c0df37a3cca595bbdae89d5eb2b1e2151c8cbcf93327c71d82c1",
     ),
     "T021-170": (
-        "2b16a639d4c48d0ffc75482f3bfd26d26de4e690b1831199d9851ff88d6bcff5",
-        "3a72266eb9c97ee9e3a5404d3906c6bfdb3808e551203bae8eba2e1bb1ef8cc2",
+        "2db4421a3cd1922a0f9cf8fb28e454160f2bbe89d338b92d7fd4752a921963b0",
+        "8a2a73128d211328f6647c3d561c4f3b922c49614436848a6b81d4165cfe425c",
     ),
     "T021-171": (
-        "51136c86f8705a47075a753f558c7462ef3a4800391da6c6e68cf7cf3dab3459",
-        "fba77384b9e6ac3f6aed09384f255996a071ca8cde281b4afe8eddeb2fa907a0",
+        "cbef4e31e3b0f7fd3e52396045aa6a340b39f14c3df27cd071ed5887e84b1c97",
+        "7299420f81d1e2d42d733cb0325031885795d8ff03f3c7c10eb889f99fa52294",
     ),
     "T021-172": (
-        "fe5c52e551643323054b9659ea8f8ed74cc1fc3b0d682a434514d777ff75f433",
-        "9aea81fb65bf82a6a212e2e01a4cbec532ab52aa6ca24a37681b34fe765b5754",
+        "1b45ca7534e6c4051e3c5c59863c4d7b702b3820cef0672f6ee53c386247d53a",
+        "1eeaf59ba47225f3b32ac90e8d3a9daba414189b41d4d78aa9c866749daa6a18",
     ),
 }
 
@@ -2894,7 +2903,14 @@ def test_remaining_retained_categories_individually():  # T021-065/066/068/069/0
             link_id=("1",), entity_id=("E3",), entity_branch_list_num_1=("1",), comp_id_1=("MAN",), atom_id_1=("C1",),
             entity_branch_list_num_2=("1",), comp_id_2=("MAN",), atom_id_2=("C2",),
         ),  # T021-073 (presence only; no required_tags enforce link endpoints match num_1 != num_2 here)
-        "_pdbx_branch_scheme": _category_table(asym_id=("BR",), entity_id=("E3",), mon_id=("MAN",), num=("1",)),  # T021-074
+        # FR-01 (focal residual corrections 20261129): enriched with the
+        # documented pdb_seq_num locator (-> _atom_site.auth_seq_id "1" of
+        # b-man) - without it the retained branched atom's scheme mapping
+        # cannot be proved and the profile now refuses; the assertion
+        # below is unchanged.
+        "_pdbx_branch_scheme": _category_table(
+            asym_id=("BR",), entity_id=("E3",), mon_id=("MAN",), num=("1",), pdb_seq_num=("1",),
+        ),  # T021-074
     }
     decisions = compute_category_decisions(
         source_context_key=plan.plan.source_context_key, categories=categories,
@@ -2970,7 +2986,11 @@ def test_branch_compound_references_reject_wrong_endpoint_and_swapped_scheme(): 
             link_id=("1",), entity_id=("E3",), entity_branch_list_num_1=("1",), comp_id_1=("MAN",), atom_id_1=("C1",),
             entity_branch_list_num_2=("2",), comp_id_2=("NAG",), atom_id_2=("C2",),
         ),
-        branch_scheme=_category_table(asym_id=("BR",), entity_id=("E3",), mon_id=("MAN",), num=("1",)),
+        # FR-01: enriched with the documented pdb_seq_num locator of the
+        # retained b-man atom (auth_seq_id "1"); assertions unchanged.
+        branch_scheme=_category_table(
+            asym_id=("BR",), entity_id=("E3",), mon_id=("MAN",), num=("1",), pdb_seq_num=("1",),
+        ),
     )
     by_cat = {d.category: d for d in decisions}
     assert by_cat["_pdbx_entity_branch_link"].kept_row_ordinals == (0,)
@@ -3005,8 +3025,14 @@ def test_branch_compound_references_reject_wrong_endpoint_and_swapped_scheme(): 
                 link_id=("1",), entity_id=("E3",), entity_branch_list_num_1=("1",), comp_id_1=("MAN",), atom_id_1=("C1",),
                 entity_branch_list_num_2=("2",), comp_id_2=("NAG",), atom_id_2=("C2",),
             ),
-            branch_scheme=_category_table(asym_id=("BR",), entity_id=("E3",), mon_id=("BMA",), num=("1",)),
+            # FR-01: same pdb_seq_num enrichment, so the refusal still
+            # comes from the scheme-vs-list compound check, not from a
+            # missing locator.
+            branch_scheme=_category_table(
+                asym_id=("BR",), entity_id=("E3",), mon_id=("BMA",), num=("1",), pdb_seq_num=("1",),
+            ),
         )
+    assert "does not reference any _pdbx_entity_branch_list" in str(excinfo.value)
     assert excinfo.value.code == "INVALID_CIF"
 
 
@@ -3342,3 +3368,36 @@ def test_catalogue_additional_observed_categories_omitted_with_full_audit():  # 
         assert by_cat[name].action == "omit", name
         assert by_cat[name].omitted_row_ordinals == (0,), name
         assert by_cat[name].source_rows_key is not None, name  # fully audited, never a fictional "all" sentinel
+
+
+def test_fr06_pure_connection_row_key_equals_category_audit_row_input():  # FR-06 / N-A (focal residual corrections 20261129)
+    # One source row (same source_context_key, ordinal 0, tokens
+    # [{id,c1}]) must carry one identity through both audit paths: the
+    # ConnectionDecision.row_key and the row input of the _struct_conn
+    # CategoryDecision.source_rows_key. Envelopes written by hand here,
+    # plus a literal golden for the canonical '_struct_conn' namespace.
+    import hashlib
+    import json
+
+    from molecular.receptor_materialization import compute_source_rows_key
+
+    def hand_h(payload):
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    source_context_key = _hex(9)
+    decisions = _connection_scenario(
+        retained1=False, retained2=False, symmetry1="1_555", symmetry2="1_555", source_context_key=source_context_key,
+    )
+    hand_row_key = hand_h({
+        "kind": "receptor-materialization-source-row", "version": "1.0", "source_context_key": source_context_key,
+        "category": "_struct_conn", "ordinal": 0, "tokens": [{"tag": "id", "token": "c1"}],
+    })
+    assert decisions[0].row_key == hand_row_key
+    assert hand_row_key == "66143f5ed1037befe48684b69506e5d1e3a6448d73bbc58246560e37d7e7fdc6"
+    table = RawCategoryTable(columns={"id": ("c1",)}, raw_columns={"id": ("c1",)})
+    assert compute_source_rows_key(source_context_key=source_context_key, category="_struct_conn", table=table) == hand_h({
+        "kind": "receptor-materialization-source-category", "version": "1.0", "source_context_key": source_context_key,
+        "category": "_struct_conn", "rows": [decisions[0].row_key],
+    })

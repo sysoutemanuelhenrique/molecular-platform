@@ -1921,3 +1921,838 @@ def test_materialize_receptor_cif021_preserves_interruption_instance_at_every_bo
             assert caught.code == 7
     else:
         pytest.fail(f"expected {exception_cls.__name__} to propagate from {boundary!r}")
+
+
+# ==========================================================================
+# Increment 021 CP2 - focal residual corrections (task
+# 021-CHECKPOINT2-FOCAL-RESIDUAL-CORRECTIONS, 29/11/2026): permanent,
+# repository-resident native proofs for FR-01..FR-06. Every case below
+# runs the real public `materialize_receptor_cif021` with real Gemmi
+# 0.7.5, real RAW bytes (literal minimal CIF or a real deposition,
+# mutated only in memory) and the four real 020 document snapshots - no
+# success mock, no patched production function.
+# ==========================================================================
+
+
+def _fr_sub(old: str, new: str, text: str = _MINIMAL_CIF) -> str:
+    assert old in text, old
+    return text.replace(old, new, 1)
+
+
+def _fr_refusal(text: str):
+    with pytest.raises(MaterializationExecutionError) as excinfo:
+        _materialize_mutated_minimal_cif(text)
+    return excinfo.value
+
+
+def _fr_output_cell(result, category: str, tag: str):
+    """Raw (still-quoted) tokens of one output column, read back with an
+    independent real Gemmi parse of the written bytes."""
+
+    block = gemmi.cif.read_string(result.output_bytes.decode("utf-8")).sole_block()
+    return list(block.get_mmcif_category(f"_{category}.", raw=True)[tag])
+
+
+_FR_MET_ATOM = "ATOM 5 S SD . MET B E2 1 B 1 ? 1 9.000 9.000 9.000 1.00 12.00"
+_FR_ATOM1_TAIL = "A 1 ? 1 1.000 2.000 3.000 1.00 10.00"
+
+
+def _fr_with_water(row: str) -> str:
+    text = _fr_sub("E2 polymer", "E2 polymer\nE4 water")
+    text = _fr_sub("A E1\nB E2", "A E1\nB E2\nW E4", text)
+    text = _fr_sub("MET 'L-peptide linking'", "MET 'L-peptide linking'\nHOH non-polymer", text)
+    return _fr_sub(_FR_MET_ATOM, _FR_MET_ATOM + "\n" + row, text)
+
+
+# --- FR-02 (MAJOR-7): indistinguishable occurrence, typed refusal ---------
+
+
+def test_fr02_occurrence_without_label_or_auth_seq_is_typed_invalid_cif_plan():  # FR-02 / MAJOR-7
+    from pydantic import ValidationError as PydanticValidationError
+
+    text = _fr_with_water("HETATM 10 O O . HOH W E4 . W ? ? 1 5.000 5.000 5.000 1.00 20.00")
+    error = _fr_refusal(text)
+    assert error.code == "INVALID_CIF"
+    assert error.phase == "plan"
+    assert isinstance(error.__cause__, MaterializationAdapterError)
+    assert error.__cause__.code == "INVALID_CIF"
+    assert not isinstance(error, PydanticValidationError)
+    assert "neither a label_seq_id nor an auth_seq_id" in str(error)
+
+
+@pytest.mark.parametrize(
+    "row,label",
+    [
+        ("HETATM 10 O O . HOH W E4 . W 52 ? 1 5.000 5.000 5.000 1.00 20.00", "auth-only"),
+        ("HETATM 10 O O . HOH W E4 '.' W ? ? 1 5.000 5.000 5.000 1.00 20.00", "quoted-dot-label-seq"),
+        ("HETATM 10 O O . HOH W E4 . W '?' ? 1 5.000 5.000 5.000 1.00 20.00", "quoted-q-auth-seq"),
+    ],
+)
+def test_fr02_distinguishable_occurrences_still_accepted(row, label):  # FR-02 / MAJOR-7 controls
+    # A real auth_seq_id alone distinguishes the occurrence; a *quoted*
+    # '.'/'?' is a genuine token (never collapsed into a CIF null) and so
+    # is not caught by the narrow guard either. Its literal survives.
+    result = _materialize_mutated_minimal_cif(_fr_with_water(row))
+    water = {d.atom_id: d for d in result.plan.atom_decisions}["10"]
+    assert water.retained is True
+    if label == "quoted-dot-label-seq":
+        assert _fr_output_cell(result, "atom_site", "label_seq_id")[-1] == "'.'"
+    if label == "quoted-q-auth-seq":
+        assert _fr_output_cell(result, "atom_site", "auth_seq_id")[-1] == "'?'"
+
+
+def test_fr02_label_seq_only_occurrence_accepted():  # FR-02 control: label_seq_id alone
+    text = _fr_sub("ATOM 1 C CA . ALA A E1 1 A 1 ?", "ATOM 1 C CA . ALA A E1 1 A ? ?")
+    result = _materialize_mutated_minimal_cif(text)
+    assert {d.atom_id: d for d in result.plan.atom_decisions}["1"].retained is True
+
+
+# --- FR-03 (MAJOR-2): raw numeric grammar, permanent public cases ---------
+
+
+@pytest.mark.parametrize(
+    "tail,case_id",
+    [
+        ("A 1 ? 1 1.000 2.000 3.000 '1.00' 10.00", "occupancy-single-quoted"),
+        ('A 1 ? 1 1.000 2.000 3.000 "1.00" 10.00', "occupancy-double-quoted"),
+        ("A 1 ? 1 1.000 2.000 3.000\n;1.00\n;\n10.00", "occupancy-multiline"),
+        ("A 1 ? 1 1.000 2.000 3.000 1.00 '10.00'", "b-single-quoted"),
+        ('A 1 ? 1 1.000 2.000 3.000 1.00 "10.00"', "b-double-quoted"),
+        ("A 1 ? 1 1.000 2.000 3.000 1.00\n;10.00\n;", "b-multiline"),
+        ("A 1 ? 1 1.000 2.000 3.000 '?' 10.00", "occupancy-quoted-null-lookalike"),
+        ("A 1 ? 1 1.000 2.000 3.000 1.00 '.'", "b-quoted-null-lookalike"),
+        ("A 1 ? 1 1_000 2.000 3.000 1.00 10.00", "coordinate-underscore"),
+        ("A 1 ? 1 1.2(4)e3 2.000 3.000 1.00 10.00", "coordinate-su-before-exponent"),
+        ("A 1 ? 1 1.000 2.000 3.000 -0.50 10.00", "occupancy-negative"),
+        ("A 1 ? 1 1.000 2.000 3.000 1.00 1_0", "b-underscore"),
+        ("A 1 ? 1 1.000 2.000 3.000 1.00 nan", "b-nan"),
+        ("A 1 ? 1 1.000 2.000 3.000 inf 10.00", "occupancy-inf"),
+    ],
+)
+def test_fr03_atom_site_numeric_malformed_or_quoted_refused(tail, case_id):  # FR-03 / MAJOR-2
+    error = _fr_refusal(_fr_sub(_FR_ATOM1_TAIL, tail))
+    assert (error.code, error.phase) == ("INVALID_CIF", "plan"), case_id
+
+
+@pytest.mark.parametrize(
+    "tail,column,expected_token,case_id",
+    [
+        ("A 1 ? 1 1.000 2.000 3.000 ? .", "occupancy", "?", "real-null-occupancy-and-b"),
+        ("A 1 ? 1 1.000 2.000 3.000 0.00 10.00", "occupancy", "0.00", "zero-occupancy"),
+        ("A 1 ? 1 -1.000 +2.000 3.0e0 1.00 10.00", "cartn_y", "+2.000", "signed-and-exponent-coordinates"),
+        ("A 1 ? 1 1.000(3) 2.000 3.000 1.00 10.00", "cartn_x", "1.000(3)", "standard-uncertainty"),
+        ("A 1 ? 1 1.000 2.000 3.000 1.00 1.2E+1", "b_iso_or_equiv", "1.2E+1", "b-signed-exponent"),
+    ],
+)
+def test_fr03_atom_site_numeric_valid_tokens_preserved(tail, column, expected_token, case_id):  # FR-03 / MAJOR-2
+    result = _materialize_mutated_minimal_cif(_fr_sub(_FR_ATOM1_TAIL, tail))
+    assert {d.atom_id: d for d in result.plan.atom_decisions}["1"].retained is True
+    # Literal source token written unchanged - never re-formatted.
+    assert _fr_output_cell(result, "atom_site", column)[0] == expected_token, case_id
+
+
+def _fr_with_formal_charge(first_value: str) -> str:
+    text = _fr_sub("_atom_site.B_iso_or_equiv\n", "_atom_site.B_iso_or_equiv\n_atom_site.pdbx_formal_charge\n")
+    lines = []
+    seen_first = False
+    for line in text.split("\n"):
+        if line.startswith("ATOM "):
+            line = f"{line} {first_value if not seen_first else '?'}"
+            seen_first = True
+        lines.append(line)
+    return "\n".join(lines)
+
+
+@pytest.mark.parametrize("token", ["?", ".", "0", "-1", "+1", "01", "-2"])
+def test_fr03_formal_charge_valid_integer_or_real_null_preserved(token):  # FR-03 / MAJOR-2
+    # Integer type [+-]?[0-9]+ or a real null: no chemical range or
+    # charge calculation, and no canonical-spelling restriction (+1/01).
+    result = _materialize_mutated_minimal_cif(_fr_with_formal_charge(token))
+    assert {d.atom_id: d for d in result.plan.atom_decisions}["1"].retained is True
+    assert _fr_output_cell(result, "atom_site", "pdbx_formal_charge")[0] == token
+
+
+@pytest.mark.parametrize("token", ["'1'", '"1"', "1.5", "1.0", "abc", "1_0", "'?'", "١"])
+def test_fr03_formal_charge_quoted_float_or_non_integer_refused(token):  # FR-03 / MAJOR-2
+    text = _fr_with_formal_charge(token)
+    with pytest.raises(MaterializationExecutionError) as excinfo:
+        _materialize_mutated_minimal_cif(text)
+    # Non-ASCII digits are refused either by the frozen integer grammar
+    # (plan) or earlier by Gemmi itself (parse) - always INVALID_CIF.
+    assert excinfo.value.code == "INVALID_CIF"
+    assert excinfo.value.phase in (("plan",) if token != "١" else ("plan", "parse"))
+
+
+def _fr_1a2p_materialize(text: str):
+    dispositions = (
+        _remove_dispositions([("D", "ZN"), ("E", "ZN"), ("F", "ZN")], "metal-ion")
+        + _remove_dispositions([("G", "HOH"), ("H", "HOH"), ("I", "HOH")], "water")
+    )
+    return _real_fixture_materialize(
+        pdbid="1A2P", raw_bytes=text.encode("utf-8"), resolved_model=1,
+        resolved_chains=(ResolvedChainSelection(label_asym_id="A", label_entity_id="1", model_number=1),),
+        dispositions=dispositions,
+    )
+
+
+_FR_NCS_ROW1 = (
+    "1 given ? 0.757790 0.647480 0.080780 0.646210 -0.761860 0.044460 0.090330 0.018510 -0.995740 "
+    "-58.48021 51.57518 98.15767"
+)
+
+
+def _fr_1a2p_text() -> str:
+    text = _real_fixture_bytes("ncs_1a2p", "1A2P_ncs_isolated.cif").decode("utf-8")
+    assert _FR_NCS_ROW1 in text
+    return text
+
+
+def _fr_1a2p_first_anisotrop_row(text: str):
+    lines = text.split("\n")
+    start = next(i for i, line in enumerate(lines) if line.startswith("_atom_site_anisotrop.id"))
+    header = []
+    index = start
+    while lines[index].startswith("_atom_site_anisotrop."):
+        header.append(lines[index].strip().split(".", 1)[1])
+        index += 1
+    return header, lines[index]
+
+
+@pytest.mark.parametrize(
+    "replacement,case_id",
+    [
+        (_FR_NCS_ROW1.replace("0.757790", "'0.757790'"), "ncs-matrix-single-quoted"),
+        (_FR_NCS_ROW1.replace("-58.48021", '"-58.48021"'), "ncs-vector-double-quoted"),
+        (_FR_NCS_ROW1.replace("0.757790", "NaN"), "ncs-matrix-nan"),
+        (_FR_NCS_ROW1.replace("98.15767", "inf"), "ncs-vector-inf"),
+    ],
+)
+def test_fr03_real_1a2p_quoted_or_nonfinite_ncs_component_refused(replacement, case_id):  # FR-03 / MAJOR-2
+    text = _fr_1a2p_text().replace(_FR_NCS_ROW1, replacement, 1)
+    with pytest.raises(MaterializationExecutionError) as excinfo:
+        _fr_1a2p_materialize(text)
+    assert (excinfo.value.code, excinfo.value.phase) == ("INVALID_CIF", "plan"), case_id
+
+
+def test_fr03_real_1a2p_tensor_quoted_or_nonfinite_refused_and_valid_families_accepted():  # FR-03 / MAJOR-2
+    text = _fr_1a2p_text()
+    header, row = _fr_1a2p_first_anisotrop_row(text)
+    tokens = row.split()
+    u11 = header.index("U[1][1]")
+    u23 = header.index("U[2][3]")
+
+    # Control: the same real row re-spaced, unquoted - accepted, and the
+    # whole real pipeline still reaches the NCS guard.
+    accepted = _fr_1a2p_materialize(text.replace(row, " ".join(tokens), 1))
+    by_cat = {d.category: d for d in accepted.plan.category_decisions}
+    assert by_cat["_struct_ncs_oper"].action == "guard_then_omit"
+    assert by_cat["_atom_site_anisotrop"].kept_row_ordinals[:1] == (0,)
+
+    for column_index, bad in ((u11, f"'{tokens[u11]}'"), (u23, f'"{tokens[u23]}"'), (u11, "NaN")):
+        mutated = list(tokens)
+        mutated[column_index] = bad
+        with pytest.raises(MaterializationExecutionError) as excinfo:
+            _fr_1a2p_materialize(text.replace(row, " ".join(mutated), 1))
+        assert (excinfo.value.code, excinfo.value.phase) == ("INVALID_CIF", "plan"), bad
+
+    # The B family of the same frozen tensor rule: renaming the six real
+    # U tags to B[i][j] (one consistent family) is accepted; a quoted B
+    # component is refused exactly like a quoted U component.
+    b_text = text
+    for ij in ("[1][1]", "[2][2]", "[3][3]", "[1][2]", "[1][3]", "[2][3]"):
+        b_text = b_text.replace(f"_atom_site_anisotrop.U{ij} ", f"_atom_site_anisotrop.B{ij} ", 1)
+    b_accepted = _fr_1a2p_materialize(b_text)
+    assert {d.category: d for d in b_accepted.plan.category_decisions}["_atom_site_anisotrop"].action == "filter"
+    mutated = list(tokens)
+    mutated[u11] = f"'{tokens[u11]}'"
+    with pytest.raises(MaterializationExecutionError) as excinfo:
+        _fr_1a2p_materialize(b_text.replace(row, " ".join(mutated), 1))
+    assert (excinfo.value.code, excinfo.value.phase) == ("INVALID_CIF", "plan")
+
+
+# --- FR-05 (MINOR-5 / O-2): special-position context on real 3DG1 ---------
+
+_FR_3DG1_MODEL_LINE = "_pdbx_struct_special_symmetry.PDB_model_num   1 "
+_FR_3DG1_SEQ_LINE = "_pdbx_struct_special_symmetry.label_seq_id    . "
+_FR_3DG1_WATER8 = "HETATM 41 O O   . HOH B 2 . ? 3.536  1.874  3.265 1.00 37.16 ? 8 HOH A O   1 \n"
+# In-memory second model rows (new atom id 42), copied from the real
+# deposited water rows 40/41 with pdbx_PDB_model_num=2 - only to obtain a
+# genuinely present, excluded model for the zero-overlap control.
+_FR_3DG1_MODEL2_WATER7 = "HETATM 42 O O   . HOH B 2 . ? 16.644 2.271  8.365 0.50 33.57 ? 7 HOH A O   2 \n"
+_FR_3DG1_MODEL2_WATER8 = "HETATM 42 O O   . HOH B 2 . ? 3.536  1.874  3.265 1.00 37.16 ? 8 HOH A O   2 \n"
+
+
+def _fr_3dg1_text() -> str:
+    text = _real_fixture_bytes("3dg1", "3DG1_trimmed.cif").decode("utf-8")
+    for anchor in (_FR_3DG1_MODEL_LINE, _FR_3DG1_SEQ_LINE, _FR_3DG1_WATER8):
+        assert anchor in text
+    return text
+
+
+def _fr_3dg1_counts(text: str, dispositions=()):
+    result = _real_fixture_materialize(
+        pdbid="3DG1", raw_bytes=text.encode("utf-8"), resolved_model=1,
+        resolved_chains=(ResolvedChainSelection(label_asym_id="A", label_entity_id="1", model_number=1),),
+        dispositions=dispositions,
+    )
+    summary = result.plan.special_positions
+    return result, (summary.source_annotation_count, summary.retained_annotation_count, summary.retained_unique_atom_count)
+
+
+def _fr_3dg1_model(token: str, text: str = None) -> str:
+    text = _fr_3dg1_text() if text is None else text
+    return text.replace(_FR_3DG1_MODEL_LINE, f"_pdbx_struct_special_symmetry.PDB_model_num   {token} ", 1)
+
+
+@pytest.mark.parametrize("token", ["1", "01", "+1", "?", "."])
+def test_fr05_special_position_model_valid_spellings_and_null(token):  # FR-05 / MINOR-5
+    result, counts = _fr_3dg1_counts(_fr_3dg1_model(token))
+    assert counts == (1, 1, 1)
+    assert "special-position-annotations-omitted" in result.plan.plan.warnings
+
+
+@pytest.mark.parametrize("token", ["'1'", '"1"', "0", "-1", "1.0", "abc", "1_0"])
+def test_fr05_special_position_model_quoted_or_non_positive_refused(token):  # FR-05 / MINOR-5
+    with pytest.raises(MaterializationExecutionError) as excinfo:
+        _fr_3dg1_counts(_fr_3dg1_model(token))
+    assert (excinfo.value.code, excinfo.value.phase) == ("INVALID_CIF", "plan")
+
+
+def test_fr05_special_position_model_absent_from_source_refused():  # FR-05 / O-2
+    # Single-model 3DG1 annotated model 2: an informed model no
+    # _atom_site row declares is an unresolvable context, never a
+    # "known excluded model" silently giving 1/0/0.
+    with pytest.raises(MaterializationExecutionError) as excinfo:
+        _fr_3dg1_counts(_fr_3dg1_model("2"))
+    assert (excinfo.value.code, excinfo.value.phase) == ("INVALID_CIF", "plan")
+    assert "names a model that no _atom_site row declares" in str(excinfo.value)
+
+
+def test_fr05_special_position_matching_context_in_present_excluded_model_is_zero_overlap():  # FR-05 / O-2
+    text = _fr_3dg1_text().replace(_FR_3DG1_WATER8, _FR_3DG1_WATER8 + _FR_3DG1_MODEL2_WATER7, 1)
+    # Annotation for model 2: the named residue (B/HOH auth 7) really
+    # exists in model 2, which M (model 1) excludes -> resolved, 1/0/0.
+    _, counts = _fr_3dg1_counts(_fr_3dg1_model("2", text))
+    assert counts == (1, 0, 0)
+    # Same multi-model RAW, annotation for model 1 -> still 1/1/1.
+    _, counts = _fr_3dg1_counts(text)
+    assert counts == (1, 1, 1)
+
+
+def test_fr05_special_position_present_model_without_named_residue_refused():  # FR-05 / O-2
+    # Model 2 exists (water auth 8 only) but the named residue (auth 7)
+    # is not in it: a similar residue in model 1 never satisfies the
+    # informed model field.
+    text = _fr_3dg1_text().replace(_FR_3DG1_WATER8, _FR_3DG1_WATER8 + _FR_3DG1_MODEL2_WATER8, 1)
+    with pytest.raises(MaterializationExecutionError) as excinfo:
+        _fr_3dg1_counts(_fr_3dg1_model("2", text))
+    assert (excinfo.value.code, excinfo.value.phase) == ("INVALID_CIF", "plan")
+    assert "of its declared model" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("altloc,expected", [("Z", None), ("'?'", None), ("?", (1, 1, 1)), (".", (1, 1, 1))])
+def test_fr05_special_position_altloc_unknown_refused_null_accepted(altloc, expected):  # FR-05 / MINOR-5
+    text = _fr_3dg1_text().replace(
+        _FR_3DG1_SEQ_LINE, _FR_3DG1_SEQ_LINE + f"\n_pdbx_struct_special_symmetry.label_alt_id    {altloc} ", 1,
+    )
+    if expected is None:
+        with pytest.raises(MaterializationExecutionError) as excinfo:
+            _fr_3dg1_counts(text)
+        assert (excinfo.value.code, excinfo.value.phase) == ("INVALID_CIF", "plan")
+    else:
+        _, counts = _fr_3dg1_counts(text)
+        assert counts == expected
+
+
+def test_fr05_special_position_removed_component_is_zero_overlap():  # FR-05: removed-component control preserved
+    _, counts = _fr_3dg1_counts(
+        _fr_3dg1_text(), dispositions=_remove_dispositions([("B", "HOH")], "water"),
+    )
+    assert counts == (1, 0, 0)
+
+
+# --- FR-01 (MAJOR-5 / T021-072): retained branched atoms vs scheme/list ----
+
+_FR_SCHEME_COLUMNS = (
+    "asym_id", "entity_id", "mon_id", "num", "pdb_asym_id", "pdb_mon_id", "pdb_seq_num", "auth_seq_num", "pdb_ins_code",
+)
+_FR_BRANCH_LIST = "E3 1 NAG\nE3 2 BMA"
+_FR_BRANCH_LINK = "1 E3 2 BMA C1 O1 1 NAG O4 HO4"
+_FR_BRANCH_SCHEME = "C E3 NAG 1 C NAG 1 1 ?\nC E3 BMA 2 C BMA 2 2 ?"
+_FR_BRANCH_ATOMS = (("NAG", "1", "NAG", "?"), ("BMA", "2", "BMA", "?"))
+
+
+def _fr_branched_text(
+    branch_list, branch_link, branch_scheme, atoms=_FR_BRANCH_ATOMS,
+    scheme_columns=_FR_SCHEME_COLUMNS, with_auth_comp=True,
+):
+    """`_MINIMAL_CIF` plus one real-shaped branched entity E3 (chain C):
+    `atoms` are (label_comp_id, auth_seq_id, auth_comp_id, ins_code)
+    per HETATM row; `_atom_site.auth_comp_id` is a real source column
+    (also given to every pre-existing ATOM row, equal to its label
+    component) unless `with_auth_comp=False`."""
+
+    text = _fr_sub("E2 polymer", "E2 polymer\nE3 branched")
+    text = _fr_sub("A E1\nB E2", "A E1\nB E2\nC E3", text)
+    text = _fr_sub(
+        "MET 'L-peptide linking'",
+        "MET 'L-peptide linking'\nNAG 'D-saccharide, beta linking'\nBMA 'D-saccharide, beta linking'\n"
+        "MAN 'D-saccharide, alpha linking'",
+        text,
+    )
+    if with_auth_comp:
+        text = _fr_sub("_atom_site.B_iso_or_equiv\n", "_atom_site.B_iso_or_equiv\n_atom_site.auth_comp_id\n", text)
+        text = "\n".join(
+            f"{line} {line.split()[5]}" if line.startswith("ATOM ") else line for line in text.split("\n")
+        )
+    rows = []
+    for index, (comp, auth_seq, auth_comp, ins) in enumerate(atoms):
+        row = f"HETATM {20 + index} C C1 . {comp} C E3 . C {auth_seq} {ins} 1 {6 + index}.000 6.000 6.000 1.00 20.00"
+        rows.append(f"{row} {auth_comp}" if with_auth_comp else row)
+    anchor = _FR_MET_ATOM + (" MET" if with_auth_comp else "")
+    text = _fr_sub(anchor, anchor + "\n" + "\n".join(rows), text)
+    blocks = [
+        "_pdbx_entity_branch.entity_id E3\n_pdbx_entity_branch.type oligosaccharide\n#",
+        "loop_\n_pdbx_entity_branch_list.entity_id\n_pdbx_entity_branch_list.num\n_pdbx_entity_branch_list.comp_id\n"
+        + branch_list + "\n#",
+    ]
+    if branch_link is not None:
+        blocks.append(
+            "loop_\n" + "\n".join(f"_pdbx_entity_branch_link.{column}" for column in (
+                "link_id", "entity_id", "entity_branch_list_num_1", "comp_id_1", "atom_id_1", "leaving_atom_id_1",
+                "entity_branch_list_num_2", "comp_id_2", "atom_id_2", "leaving_atom_id_2",
+            )) + "\n" + branch_link + "\n#"
+        )
+    blocks.append(
+        "loop_\n" + "\n".join(f"_pdbx_branch_scheme.{column}" for column in scheme_columns) + "\n" + branch_scheme + "\n#"
+    )
+    return text + "\n".join(blocks) + "\n"
+
+
+def _fr_branched_accepts(text):
+    result = _materialize_mutated_minimal_cif(text)
+    decisions = {d.atom_id: d for d in result.plan.atom_decisions}
+    assert decisions["20"].retained is True and decisions["21"].retained is True
+    return result, {d.category: d for d in result.plan.category_decisions}
+
+
+def test_fr01_native_valid_branch_kept_whole():  # FR-01 / T021-072-074 positive
+    _, by_cat = _fr_branched_accepts(_fr_branched_text(_FR_BRANCH_LIST, _FR_BRANCH_LINK, _FR_BRANCH_SCHEME))
+    assert by_cat["_pdbx_entity_branch_list"].kept_row_ordinals == (0, 1)
+    assert by_cat["_pdbx_entity_branch_link"].kept_row_ordinals == (0,)
+    assert by_cat["_pdbx_branch_scheme"].kept_row_ordinals == (0, 1)
+
+
+def test_fr01_native_declared_unobserved_monomer_and_coordinate_free_leaving_atoms_accepted():  # FR-01
+    text = _fr_branched_text(
+        _FR_BRANCH_LIST + "\nE3 3 MAN", _FR_BRANCH_LINK + "\n2 E3 3 MAN C1 O1 2 BMA O3 HO3",
+        _FR_BRANCH_SCHEME + "\nC E3 MAN 3 C MAN 3 3 ?",
+    )
+    _, by_cat = _fr_branched_accepts(text)
+    assert by_cat["_pdbx_entity_branch_list"].kept_row_ordinals == (0, 1, 2)
+    assert by_cat["_pdbx_entity_branch_link"].kept_row_ordinals == (0, 1)
+    assert by_cat["_pdbx_branch_scheme"].kept_row_ordinals == (0, 1, 2)
+
+
+def test_fr01_native_absent_branch_link_is_unavailability_not_invention():  # FR-01 / T021-073
+    result, by_cat = _fr_branched_accepts(_fr_branched_text(_FR_BRANCH_LIST, None, _FR_BRANCH_SCHEME))
+    assert "_pdbx_entity_branch_link" not in by_cat
+    assert "_pdbx_entity_branch_link" not in result.output_bytes.decode("utf-8")
+
+
+@pytest.mark.parametrize(
+    "branch_list,branch_link,branch_scheme,atoms,case_id",
+    [
+        # Reviewer counterexample 1: list and scheme coherent with each
+        # other (1=BMA, 2=NAG) but swapped against the real atoms.
+        ("E3 1 BMA\nE3 2 NAG", "1 E3 2 NAG C1 O1 1 BMA O4 HO4", "C E3 BMA 1 C BMA 1 1 ?\nC E3 NAG 2 C NAG 2 2 ?",
+         _FR_BRANCH_ATOMS, "list-and-scheme-swapped-vs-atoms"),
+        # Reviewer counterexample 2: list/scheme correct, atom component
+        # contradicts the scheme row its locator selects.
+        (_FR_BRANCH_LIST, _FR_BRANCH_LINK, _FR_BRANCH_SCHEME,
+         (("BMA", "1", "BMA", "?"), ("NAG", "2", "NAG", "?")), "atom-component-contradicts-scheme"),
+        # pdb_mon_id (-> auth_comp_id) contradicts the atom's real auth_comp_id.
+        (_FR_BRANCH_LIST, _FR_BRANCH_LINK, "C E3 NAG 1 C NDG 1 1 ?\nC E3 BMA 2 C BMA 2 2 ?",
+         _FR_BRANCH_ATOMS, "pdb-mon-id-contradicts-auth-comp-id"),
+    ],
+)
+def test_fr01_native_component_contradictions_refused(branch_list, branch_link, branch_scheme, atoms, case_id):  # FR-01
+    error = _fr_refusal(_fr_branched_text(branch_list, branch_link, branch_scheme, atoms))
+    assert (error.code, error.phase) == ("INVALID_CIF", "plan"), case_id
+    assert "contradicts the component" in str(error), case_id
+
+
+@pytest.mark.parametrize(
+    "branch_scheme,atoms,case_id",
+    [
+        # author numbering differs from branch-list num (401/402 vs 1/2)
+        ("C E3 NAG 1 C NAG 401 1 ?\nC E3 BMA 2 C BMA 402 2 ?",
+         (("NAG", "401", "NAG", "?"), ("BMA", "402", "BMA", "?")), "auth-seq-differs-from-num"),
+        # negative and alphanumeric author identifiers, literal match
+        ("C E3 NAG 1 C NAG -3 1 ?\nC E3 BMA 2 C BMA 7B 2 ?",
+         (("NAG", "-3", "NAG", "?"), ("BMA", "7B", "BMA", "?")), "auth-seq-negative-and-alphanumeric"),
+        # legitimate distinct author/label component alias (pdb_mon_id NDG)
+        ("C E3 NAG 1 C NDG 1 1 ?\nC E3 BMA 2 C BMA 2 2 ?",
+         (("NAG", "1", "NDG", "?"), ("BMA", "2", "BMA", "?")), "auth-comp-alias-distinct-from-label"),
+        # informed insertion code agreeing on both sides
+        ("C E3 NAG 1 C NAG 1 1 A\nC E3 BMA 2 C BMA 2 2 ?",
+         (("NAG", "1", "NAG", "A"), ("BMA", "2", "BMA", "?")), "insertion-code-agrees"),
+        # pdb_asym_id real null: only checked when informed
+        ("C E3 NAG 1 ? NAG 1 1 ?\nC E3 BMA 2 . BMA 2 2 ?", _FR_BRANCH_ATOMS, "pdb-asym-id-null"),
+    ],
+)
+def test_fr01_native_locator_namespaces_positive(branch_scheme, atoms, case_id):  # FR-01
+    _, by_cat = _fr_branched_accepts(_fr_branched_text(_FR_BRANCH_LIST, _FR_BRANCH_LINK, branch_scheme, atoms))
+    assert by_cat["_pdbx_branch_scheme"].kept_row_ordinals == (0, 1), case_id
+
+
+def test_fr01_native_label_component_never_inferred_as_author_component():  # FR-01
+    # Without an _atom_site.auth_comp_id column, pdb_mon_id NDG is not
+    # compared against label_comp_id NAG (no invented auth component).
+    text = _fr_branched_text(
+        _FR_BRANCH_LIST, _FR_BRANCH_LINK, "C E3 NAG 1 C NDG 1 1 ?\nC E3 BMA 2 C BMA 2 2 ?", with_auth_comp=False,
+    )
+    _fr_branched_accepts(text)
+
+
+def test_fr01_native_microheterogeneity_resolved_by_full_component_key():  # FR-01
+    # num 2 declared twice (BMA and MAN variants) sharing one locator:
+    # each real atom selects its own (entity,num,mon_id) row - no first match.
+    branch_list = "E3 1 NAG\nE3 2 BMA\nE3 2 MAN"
+    branch_scheme = _FR_BRANCH_SCHEME + "\nC E3 MAN 2 C MAN 2 2 ?"
+    for atoms in (_FR_BRANCH_ATOMS, (("NAG", "1", "NAG", "?"), ("MAN", "2", "MAN", "?"))):
+        _, by_cat = _fr_branched_accepts(_fr_branched_text(branch_list, _FR_BRANCH_LINK, branch_scheme, atoms))
+        assert by_cat["_pdbx_branch_scheme"].kept_row_ordinals == (0, 1, 2)
+
+
+@pytest.mark.parametrize(
+    "branch_list,branch_scheme,atoms,scheme_columns,message,case_id",
+    [
+        (_FR_BRANCH_LIST, "C E3 NAG 1\nC E3 BMA 2", _FR_BRANCH_ATOMS, _FR_SCHEME_COLUMNS[:4],
+         "declares no pdb_seq_num", "scheme-without-pdb-seq-num-locator"),
+        # auth_seq_num (-> pdbx_auth_seq_id) is never an alias of pdb_seq_num
+        (_FR_BRANCH_LIST, "C E3 NAG 1 C NAG 501 1 ?\nC E3 BMA 2 C BMA 502 2 ?", _FR_BRANCH_ATOMS, _FR_SCHEME_COLUMNS,
+         "matches no '_pdbx_branch_scheme' row", "auth-seq-num-not-aliased"),
+        # no numeric normalization of author identifiers ("01" != "1")
+        (_FR_BRANCH_LIST, "C E3 NAG 1 C NAG 01 1 ?\nC E3 BMA 2 C BMA 2 2 ?", _FR_BRANCH_ATOMS, _FR_SCHEME_COLUMNS,
+         "matches no '_pdbx_branch_scheme' row", "author-id-not-numerically-normalized"),
+        (_FR_BRANCH_LIST, "C E3 NAG 1 X NAG 1 1 ?\nC E3 BMA 2 C BMA 2 2 ?", _FR_BRANCH_ATOMS, _FR_SCHEME_COLUMNS,
+         "matches no '_pdbx_branch_scheme' row", "pdb-asym-id-contradicts"),
+        (_FR_BRANCH_LIST, "C E3 NAG 1 C NAG 1 1 A\nC E3 BMA 2 C BMA 2 2 ?", _FR_BRANCH_ATOMS, _FR_SCHEME_COLUMNS,
+         "matches no '_pdbx_branch_scheme' row", "insertion-code-scheme-only"),
+        (_FR_BRANCH_LIST, "C E3 NAG 1 C NAG 1 1\nC E3 BMA 2 C BMA 2 2",
+         (("NAG", "1", "NAG", "A"), ("BMA", "2", "BMA", "?")), _FR_SCHEME_COLUMNS[:-1],
+         "declares no pdb_ins_code", "insertion-code-without-scheme-column"),
+        (_FR_BRANCH_LIST, _FR_BRANCH_SCHEME, _FR_BRANCH_ATOMS + (("MAN", "9", "MAN", "?"),), _FR_SCHEME_COLUMNS,
+         "matches no '_pdbx_branch_scheme' row", "retained-atom-missing-from-scheme"),
+        ("E3 1 NAG\nE3 2 BMA\nE3 3 BMA", _FR_BRANCH_SCHEME + "\nC E3 BMA 3 C BMA 2 3 ?", _FR_BRANCH_ATOMS,
+         _FR_SCHEME_COLUMNS, "maps ambiguously", "ambiguous-same-component-two-nums"),
+    ],
+)
+def test_fr01_native_missing_or_ambiguous_mapping_refused(
+    branch_list, branch_scheme, atoms, scheme_columns, message, case_id,
+):  # FR-01
+    text = _fr_branched_text(branch_list, _FR_BRANCH_LINK, branch_scheme, atoms, scheme_columns=scheme_columns)
+    error = _fr_refusal(text)
+    assert (error.code, error.phase) == ("INVALID_CIF", "plan"), case_id
+    assert message in str(error), case_id
+
+
+def test_fr01_native_original_compound_checks_still_refuse_first():  # FR-01: MAJOR-5 closed checks preserved
+    for branch_link, branch_scheme in (
+        ("1 E3 9 BMA C1 O1 1 NAG O4 HO4", _FR_BRANCH_SCHEME),
+        ("1 E3 2 MAN C1 O1 1 NAG O4 HO4", _FR_BRANCH_SCHEME),
+        (_FR_BRANCH_LINK, "C E3 BMA 1 C BMA 1 1 ?\nC E3 NAG 2 C NAG 2 2 ?"),
+    ):
+        error = _fr_refusal(_fr_branched_text(_FR_BRANCH_LIST, branch_link, branch_scheme))
+        assert (error.code, error.phase) == ("INVALID_CIF", "plan")
+        assert "does not reference any _pdbx_entity_branch_list" in str(error)
+
+
+# --- FR-06 (N-A): one source row, one canonical row identity --------------
+
+
+def _fr_hand_h(payload) -> str:
+    """Independent re-implementation of the frozen H (SCHEMAS, Section 13):
+    SHA-256 of UTF-8 canonical JSON, sort_keys, compact, non-ASCII kept."""
+
+    import json
+
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+
+def _fr_hand_struct_conn_row_keys(raw_bytes: bytes, source_context_key: str):
+    """Hand-written row envelopes for every real `_struct_conn` row, read
+    with an independent Gemmi pass (raw tokens, lowercase tags sorted,
+    nulls kept as their literal markers), category '_struct_conn'."""
+
+    table = gemmi.cif.read_string(raw_bytes.decode("utf-8")).sole_block().get_mmcif_category("_struct_conn.", raw=True)
+    tags = sorted(table)
+    row_count = len(table[tags[0]])
+    return [
+        _fr_hand_h({
+            "kind": "receptor-materialization-source-row", "version": "1.0",
+            "source_context_key": source_context_key, "category": "_struct_conn", "ordinal": ordinal,
+            "tokens": [{"tag": tag.lower(), "token": table[tag][ordinal]} for tag in tags],
+        })
+        for ordinal in range(row_count)
+    ]
+
+
+def test_fr06_connection_and_category_audit_share_one_struct_conn_row_identity():  # FR-06 / N-A
+    raw_bytes = _MINIMAL_CIF.encode("utf-8")
+    result = _materialize_mutated_minimal_cif(_MINIMAL_CIF)
+    source_context_key = result.plan.plan.source_context_key
+    hand_row_keys = _fr_hand_struct_conn_row_keys(raw_bytes, source_context_key)
+    assert len(hand_row_keys) == 2
+    # ConnectionDecision.row_key == hand-written envelope (category '_struct_conn').
+    assert [d.row_key for d in result.plan.connection_decisions] == hand_row_keys
+    assert [d.ordinal for d in result.plan.connection_decisions] == [0, 1]
+    # ...and == the row inputs of the _struct_conn CategoryDecision's
+    # source_rows_key (same RAW, same source_context, ordinal and tokens).
+    struct_conn_decision = {d.category: d for d in result.plan.category_decisions}["_struct_conn"]
+    assert struct_conn_decision.source_rows_key == _fr_hand_h({
+        "kind": "receptor-materialization-source-category", "version": "1.0",
+        "source_context_key": source_context_key, "category": "_struct_conn", "rows": hand_row_keys,
+    })
+    # The legacy un-prefixed namespace is no longer produced anywhere.
+    legacy = _fr_hand_h({
+        "kind": "receptor-materialization-source-row", "version": "1.0",
+        "source_context_key": source_context_key, "category": "struct_conn", "ordinal": 0,
+        "tokens": [{"tag": t, "token": v} for t, v in sorted(
+            (k.lower(), vals[0]) for k, vals in gemmi.cif.read_string(_MINIMAL_CIF).sole_block()
+            .get_mmcif_category("_struct_conn.", raw=True).items()
+        )],
+    })
+    assert legacy not in {d.row_key for d in result.plan.connection_decisions}
+
+
+def test_fr06_row_identity_preserves_raw_null_markers_and_partner_order():  # FR-06 / N-A
+    # Literal '.' vs '?' vs quoted '?' in a K=0 row's ptnr1_symmetry keep
+    # distinct row identities (raw tokens hashed, never null-collapsed);
+    # swapping the partners changes the tokens and so the identity -
+    # partner order is never sorted away.
+    base = _fr04_raw_text("T021-170")
+    anchor = "conn3 covale B MET 1 SD ? B MET 1 CE 1_555"
+    assert anchor in base
+    keys = {}
+    for label, row in (
+        ("real-q", anchor), ("real-dot", "conn3 covale B MET 1 SD . B MET 1 CE 1_555"),
+        ("quoted-q", "conn3 covale B MET 1 SD '?' B MET 1 CE 1_555"),
+        ("partners-swapped", "conn3 covale B MET 1 CE 1_555 B MET 1 SD ?"),
+    ):
+        text = base.replace(anchor, row, 1)
+        result = _materialize_mutated_minimal_cif(text)
+        hand = _fr_hand_struct_conn_row_keys(text.encode("utf-8"), result.plan.plan.source_context_key)
+        assert [d.row_key for d in result.plan.connection_decisions] == hand, label
+        assert [d.ordinal for d in result.plan.connection_decisions] == [0, 1, 2], label
+        keys[label] = hand[2]
+    assert len(set(keys.values())) == 4
+
+
+# --- FR-04 (MINOR-4 / A42-01): seven reachable IdentityBasis pairs, native -
+
+_FR04_SCENARIOS = {
+    # scenario: (ptnr1_symmetry, ptnr2_symmetry, real _symmetry_equiv table present)
+    "T021-164": ("1_555", "1_555", False), "T021-166": ("1_555", "?", False),
+    "T021-168": ("2_555", "2_555", True), "T021-169": ("2_555", "?", True),
+    "T021-170": ("?", "1_555", False), "T021-171": ("?", "2_555", True), "T021-172": ("?", "?", False),
+}
+_FR04_EXPECTED_BASIS = {
+    "T021-164": ("pdbx-1_555-convention", "pdbx-1_555-convention"),
+    "T021-166": ("pdbx-1_555-convention", "not-applicable"),
+    "T021-168": ("source-operator", "source-operator"),
+    "T021-169": ("source-operator", "not-applicable"),
+    "T021-170": ("not-applicable", "pdbx-1_555-convention"),
+    "T021-171": ("not-applicable", "source-operator"),
+    "T021-172": ("not-applicable", "not-applicable"),
+}
+
+
+def _fr04_raw_text(scenario: str) -> str:
+    """Real RAW for one pair: `_MINIMAL_CIF` plus a second real chain-B
+    atom and a K=0 covale row conn3 between the two chain-B atoms, with
+    the pair's symmetry tokens; operator pairs add a real
+    `_symmetry_equiv` table (1 x,y,z / 2 -x,-y,z)."""
+
+    symmetry1, symmetry2, with_operators = _FR04_SCENARIOS[scenario]
+    text = _fr_sub(_FR_MET_ATOM, _FR_MET_ATOM + "\nATOM 6 C CE . MET B E2 1 B 1 ? 1 9.500 9.000 9.000 1.00 12.00")
+    conn2 = "conn2 metalc A CYS 2 SG 1_555 B MET 1 SD 1_555"
+    text = _fr_sub(conn2, conn2 + f"\nconn3 covale B MET 1 SD {symmetry1} B MET 1 CE {symmetry2}", text)
+    text = _fr_sub("loop_\n_struct_conn_type.id\ndisulf\nmetalc", "loop_\n_struct_conn_type.id\ncovale\ndisulf\nmetalc", text)
+    if with_operators:
+        text += "loop_\n_symmetry_equiv.id\n_symmetry_equiv.pos_as_xyz\n1 x,y,z\n2 -x,-y,z\n#\n"
+    return text
+
+
+def _fr04_seven_pair_probe(scenario: str) -> dict:
+    """Runs the real public pipeline twice over the same RAW bytes and
+    the same four real documents: once as parsed, once with every
+    category dict and every column dict of the real DOM visited in
+    reversed order (an effective in-memory visit permutation - real
+    parsing, serialization and output verification still run). Called in
+    fresh subprocesses under different PYTHONHASHSEED values."""
+
+    import dataclasses
+    import molecular.receptor_parsing as rp
+
+    raw_bytes = _fr04_raw_text(scenario).encode("utf-8")
+    original_parse = rp.parse_receptor_cif_dom021
+    visit_orders = []
+
+    def permuted_parse(data):
+        dom = original_parse(data)
+        categories = {}
+        for name in reversed(list(dom.categories)):
+            category = dom.categories[name]
+            categories[name] = dataclasses.replace(
+                category, columns={column: category.columns[column] for column in reversed(list(category.columns))},
+            )
+        visit_orders.append(list(categories))
+        return dataclasses.replace(dom, categories=categories, category_names=tuple(reversed(dom.category_names)))
+
+    runs = {}
+    for permute in (False, True):
+        rp.parse_receptor_cif_dom021 = permuted_parse if permute else original_parse
+        try:
+            if not permute:
+                visit_orders.append(list(original_parse(raw_bytes).categories))
+            result = _materialize_mutated_minimal_cif(raw_bytes.decode("utf-8"))
+        finally:
+            rp.parse_receptor_cif_dom021 = original_parse
+        conn3 = [d for d in result.plan.connection_decisions if d.id == "conn3"][0]
+        runs["permuted" if permute else "as-parsed"] = {
+            "raw_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "identity_basis": list(conn3.identity_basis),
+            "conn3_row_key": conn3.row_key,
+            "source_context_key": result.plan.plan.source_context_key,
+            "connection_decisions_key": result.plan.plan.connection_decisions_key,
+            "plan_key": result.plan.plan_key,
+            "output_sha256": hashlib.sha256(result.output_bytes).hexdigest(),
+            "plan_binding": result.plan.plan.model_dump(mode="json"),
+            "connection_decisions": [d.model_dump(mode="json") for d in result.plan.connection_decisions],
+            "first_category_visited": visit_orders[-1][0],
+        }
+    return runs
+
+
+# Literal goldens, pinned after FR-06 (category '_struct_conn'). Derived
+# once from the real pipeline and cross-checked by the independent hand H
+# below (row_key from Gemmi raw tokens, connection_decisions_key and
+# plan_key from the dumped decisions/binding); derivation recorded in the
+# governance report. Different pairs legitimately differ; only seeds and
+# visit orders of the *same* pair must share bytes and keys.
+_FR04_GOLDENS = {
+    "T021-164": {
+        "raw_sha256": "5b21a07f4406cda8e000f46a6d2e6e06b87528702f1f4a37584a54d121191d4d",
+        "conn3_row_key": "12f8e04bf3b93b615497ada593835d12241401ed6366d00739bb38dac4dfb304",
+        "connection_decisions_key": "864c0377bcbc86d5e2babc52fc4605e01cce949c6941248b87a9049cee68ce27",
+        "plan_key": "1701162301b53313bc360a9e66593dbd6cecb5467e9040a5040e306f5b24d928",
+        "output_sha256": "4a03419721fc1b3c838a171ab8a99c544933b4c9838bb9140ff65281ce6d64cd",
+    },
+    "T021-166": {
+        "raw_sha256": "07936056e068563aa406edb715d01fec88cf511ef620d47ac6dfbb37ca9497ac",
+        "conn3_row_key": "2263a70b51be1994bee5282667eec3ddeb116aaded2401b0175f48634db4132d",
+        "connection_decisions_key": "c08f5ed3d2b43a49566823d83107d44c1cec7727af857062d32f4f10494a75e0",
+        "plan_key": "5106260c36a12a39203754c321ed8dd298e923663f5b8474f99164f8eb4f31e7",
+        "output_sha256": "527b31c920eff4d37b0614e8dd835feaac700f83f21d5900aa9033a51013578d",
+    },
+    "T021-168": {
+        "raw_sha256": "d4ea78bf097e666c04110377c3e74857fe4bd92dfc76bba92c567c4a333f0724",
+        "conn3_row_key": "5e536462e6e37da20436caad533afa8a91c10a5e55038ee05fdccf0933a936a4",
+        "connection_decisions_key": "11421a8cbbafc92a889900888ceb1ef74683021ee9aa8e40124fa44450762a24",
+        "plan_key": "d77eb3b9062b6f50bb8d1f0d61ccfdcf3dbd425855a23b1449bc17d39ea3eea4",
+        "output_sha256": "fcbdd4e370214c70f5e10a6b542cc0ee6185670b4c234773cdc545ddd6a2218f",
+    },
+    "T021-169": {
+        "raw_sha256": "c16b5904cbe7516e89737acb5b4fc0c96f206e32af010add2983f9e8577409d1",
+        "conn3_row_key": "5be9eb9ff8063b2ec479b58228b540b0c7331e093efa1b1622860db9d4582cc9",
+        "connection_decisions_key": "82a61e460ffbbeded607551aa2203baba13a89a0b737b1486074e8a5498d3c6b",
+        "plan_key": "0621ffdc2597334b5d81fbcba3139d12cfa207d3ab63c847e653843d5fee350d",
+        "output_sha256": "d806939e10dd5efbf6961434b8a6971bc572b9a3d224d3313b4cd965f0c3f727",
+    },
+    "T021-170": {
+        "raw_sha256": "fa67f61a99c1400828c345fac596c58f3bbb78ff3ba55e293a5decc77998006a",
+        "conn3_row_key": "087e9e74e32346ee3b1af18cc44cb906313bc51c9728fa08e949d3de27184f45",
+        "connection_decisions_key": "bc22d8839548cf61684521dcb8f90f703e65f8ad18e93eabbfec3d78238b508c",
+        "plan_key": "47761d04fd3b7c9a0b4f15ccb32de31e3845ba0cb3d29b7b41dcf0252342fe63",
+        "output_sha256": "b734265b115a93b5c9fd525f347737319da821f0b586d0edf19e983022db56ce",
+    },
+    "T021-171": {
+        "raw_sha256": "e7e91c6250647db3aefda0b2d91223f219dc173b28552c9ebd8de9f275159954",
+        "conn3_row_key": "204c43e3d36045498657333ddfecfd5f25592e39feac0c1feb4785f2c8cb1347",
+        "connection_decisions_key": "c7548eafed45c8dd8199051d3e5353052115a876849bd6f66bb313f6cbb3fba3",
+        "plan_key": "ebf010b57e66eb53af13ac196176a1cba9ac90b42abfb7ed1e75fbf998a25cae",
+        "output_sha256": "426627a9f321558b26dadf8e206fdb2dd068f9e4b866f9ec110df44ad1aa9a29",
+    },
+    "T021-172": {
+        "raw_sha256": "f83b22ea0a61ed4be4817fcf6398c2d1ec7c0ccf5d8ba0fa6191f87c9a9eea24",
+        "conn3_row_key": "2e03894b30b0c5938f8c3d1d555706c604a8c6ef3cfbdd3b07586adff24f0ed4",
+        "connection_decisions_key": "0fc39d51012a92c536b5d7f5724a260e21c322402caef5096b74f7d606b78b4a",
+        "plan_key": "90f50c2568042a41a24cac1747715f216bcc69156c81db829ec285552c9dcfce",
+        "output_sha256": "0e55a8a0445f0a7d13b571b7817c71b9a2c3b915ea767e5daa70d2eb5ed02c9b",
+    },
+}
+
+
+@pytest.mark.parametrize("scenario", sorted(_FR04_SCENARIOS))
+def test_fr04_seven_native_pairs_stable_across_seeds_and_visit_permutation(scenario):  # FR-04 / MINOR-4 / T021-164-172
+    import json
+    import os
+
+    tests_dir = os.path.dirname(os.path.abspath(__file__))
+    src_dir = os.path.join(os.path.dirname(tests_dir), "src")
+    script = (
+        "import json, sys\n"
+        f"sys.path.insert(0, {src_dir!r})\n"
+        f"sys.path.insert(0, {tests_dir!r})\n"
+        "import test_receptor_parsing as t\n"
+        f"print(json.dumps(t._fr04_seven_pair_probe({scenario!r})))\n"
+    )
+    observed = []
+    for seed in ("0", "1", "12345"):
+        completed = subprocess.run(
+            [sys.executable, "-B", "-c", script], capture_output=True, text=True, timeout=120,
+            env=dict(os.environ, PYTHONHASHSEED=seed),
+        )
+        assert completed.returncode == 0, (seed, completed.stderr[-2000:])
+        runs = json.loads(completed.stdout.strip().splitlines()[-1])
+        # The visit order really changed between the two runs of one process.
+        assert runs["as-parsed"]["first_category_visited"] != runs["permuted"]["first_category_visited"]
+        observed.extend(runs.values())
+
+    keys = ("raw_sha256", "identity_basis", "conn3_row_key", "source_context_key",
+            "connection_decisions_key", "plan_key", "output_sha256")
+    first = observed[0]
+    for run in observed[1:]:
+        assert {k: run[k] for k in keys} == {k: first[k] for k in keys}, scenario
+    assert tuple(first["identity_basis"]) == _FR04_EXPECTED_BASIS[scenario]
+
+    # Independent recomputation with the hand-written H.
+    raw_bytes = _fr04_raw_text(scenario).encode("utf-8")
+    assert first["raw_sha256"] == hashlib.sha256(raw_bytes).hexdigest()
+    hand_rows = _fr_hand_struct_conn_row_keys(raw_bytes, first["source_context_key"])
+    assert first["conn3_row_key"] == hand_rows[2]
+    assert [d["row_key"] for d in first["connection_decisions"]] == hand_rows
+    assert first["connection_decisions_key"] == _fr_hand_h({
+        "kind": "receptor-materialization-connection-decisions", "version": "1.0",
+        "source_context_key": first["source_context_key"], "decisions": first["connection_decisions"],
+    })
+    assert first["plan_binding"]["connection_decisions_key"] == first["connection_decisions_key"]
+    assert first["plan_key"] == _fr_hand_h(first["plan_binding"])
+
+    golden = _FR04_GOLDENS[scenario]
+    assert first["conn3_row_key"] == golden["conn3_row_key"]
+    assert first["connection_decisions_key"] == golden["connection_decisions_key"]
+    assert first["plan_key"] == golden["plan_key"]
+    assert first["output_sha256"] == golden["output_sha256"]
+
+
+def test_fr04_seven_native_pairs_have_distinct_plan_keys():  # FR-04: pairs differ, pinned literals
+    assert len(_FR04_GOLDENS) == 7
+    assert len({g["plan_key"] for g in _FR04_GOLDENS.values()}) == 7
+    assert len({g["raw_sha256"] for g in _FR04_GOLDENS.values()}) == 7
+    for scenario, golden in _FR04_GOLDENS.items():
+        assert golden["raw_sha256"] == hashlib.sha256(_fr04_raw_text(scenario).encode("utf-8")).hexdigest()

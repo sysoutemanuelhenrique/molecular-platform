@@ -2324,7 +2324,7 @@ def resolve_connection_decisions(
                 ordinal=row.ordinal,
                 id=row.id,
                 row_key=compute_row_key(
-                    source_context_key=source_context_key, category="struct_conn",
+                    source_context_key=source_context_key, category="_struct_conn",
                     ordinal=row.ordinal, tokens=row.source_tokens,
                 ),
                 conn_type_token=row.conn_type,
@@ -4083,19 +4083,46 @@ def _resolve_special_position_row_atoms(
                 "positive, unquoted ASCII decimal integer",
                 phase="plan",
             )
+        # FR-05 (focal residual corrections 20261129, O-2): an informed
+        # model must be a model the RAW really declares, and the named
+        # residue context must resolve *in that model* - a model absent
+        # from the whole source is not a "known excluded model", and a
+        # similar residue existing only in some other model never
+        # satisfies the informed field. A fully matching context in a
+        # different, really present model that M excludes still resolves
+        # (to zero retained overlap) below.
+        if not any(atom.model == resolved_model_number for atom in atoms_by_ordinal.values()):
+            raise MaterializationExecutionError(
+                "INVALID_CIF",
+                f"category {category!r} row {row_index} pdb_model_num={raw_model_token!r} names a model "
+                "that no _atom_site row declares; its context cannot be resolved before omission",
+                phase="plan",
+            )
+        if not any(
+            _same_residue(atom) and atom.model == resolved_model_number for atom in atoms_by_ordinal.values()
+        ):
+            raise MaterializationExecutionError(
+                "INVALID_CIF",
+                f"category {category!r} row {row_index} residue context does not correspond to any "
+                f"_atom_site row of its declared model pdb_model_num={raw_model_token!r}",
+                phase="plan",
+            )
 
     # MINOR-5: an informed altloc that matches no real altloc of the
     # matched residue in any model is a genuinely unresolvable context -
     # never silently a zero-overlap resolution like "different model" or
-    # "not retained" legitimately are.
+    # "not retained" legitimately are. FR-05: when the model is informed,
+    # the altloc must exist in that declared model, never only elsewhere.
     altloc = table.value("label_alt_id", row_index) if "label_alt_id" in present_columns else None
     if altloc is not None and not any(
-        _same_residue(atom) and atom.altloc == altloc for atom in atoms_by_ordinal.values()
+        _same_residue(atom) and atom.altloc == altloc
+        and (resolved_model_number is None or atom.model == resolved_model_number)
+        for atom in atoms_by_ordinal.values()
     ):
         raise MaterializationExecutionError(
             "INVALID_CIF",
             f"category {category!r} row {row_index} label_alt_id={altloc!r} does not correspond to any "
-            "altloc of the matched residue in any model",
+            "altloc of the matched residue in its declared model (or in any model when none is declared)",
             phase="plan",
         )
 
@@ -4105,6 +4132,149 @@ def _resolve_special_position_row_atoms(
         and (resolved_model_number is None or atom.model == resolved_model_number)
         and (altloc is None or atom.altloc == altloc)
     )
+
+
+def _validate_retained_branched_atoms_against_scheme(
+    *,
+    categories: Mapping[str, "RawCategoryTable"],
+    branch_scheme_table: "RawCategoryTable",
+    valid_branch_list_triples: FrozenSet[Tuple[Optional[str], Optional[str], Optional[str]]],
+    kept_atom_ordinals: FrozenSet[int],
+    atoms_by_ordinal: Mapping[int, AtomObservation],
+) -> None:
+    """FR-01 (focal residual corrections 20261129, MAJOR-5/T021-072):
+    Section 11 requires asym<->entity<->seq/branch<->CCD coherence in the
+    relevant source - comparing the branch categories only among
+    themselves let a list/scheme pair that contradicts the real retained
+    atoms pass. Each retained branched atom occurrence is mapped to its
+    `_pdbx_branch_scheme` row through the source locators the wwPDB
+    dictionary documents for that category, each in its own namespace:
+
+        asym_id      -> _atom_site.label_asym_id
+        entity_id    -> _atom_site.label_entity_id
+        pdb_seq_num  -> _atom_site.auth_seq_id       (required locator)
+        pdb_asym_id  -> _atom_site.auth_asym_id      (when informed)
+        pdb_ins_code -> _atom_site.pdbx_PDB_ins_code (real nulls equal)
+        mon_id       -> _atom_site.label_comp_id
+        pdb_mon_id   -> _atom_site.auth_comp_id      (only when both exist)
+
+    `num` is the branch-list index, never author numbering, and
+    `auth_seq_num` (-> `_atom_site.pdbx_auth_seq_id`) is never aliased to
+    `pdb_seq_num`. Author identifiers are compared as literal decoded
+    tokens - no numeric coercion. The occurrence must resolve to exactly
+    one (entity_id,num,mon_id) branch-list key; microheterogeneity rows
+    sharing a locator are disambiguated only by the full component key,
+    never by first match. A missing/contradicting locator or component,
+    or an ambiguous mapping, refuses INVALID_CIF/plan in this profile -
+    without graph repair, and without requiring coordinates for a
+    declared monomer that has none (scheme rows without retained atoms
+    are untouched). `auth_comp_id` is read from the source `_atom_site`
+    table by ordinal, never inferred from `label_comp_id`; the frozen
+    AtomObservation DTO is not extended."""
+
+    branched_atoms = tuple(
+        (ordinal, atoms_by_ordinal[ordinal])
+        for ordinal in sorted(kept_atom_ordinals)
+        if ordinal in atoms_by_ordinal and atoms_by_ordinal[ordinal].entity_type == "branched"
+    )
+    if not branched_atoms:
+        return
+
+    scheme_columns = frozenset(branch_scheme_table.columns.keys())
+    if "pdb_seq_num" not in scheme_columns:
+        raise MaterializationExecutionError(
+            "INVALID_CIF",
+            "retained branched atoms are present but '_pdbx_branch_scheme' declares no pdb_seq_num "
+            "(the documented locator of _atom_site.auth_seq_id); the atom-to-scheme/branch-list mapping "
+            "cannot be proved in this profile",
+            phase="plan",
+        )
+
+    def scheme_value(column: str, row_index: int) -> Optional[str]:
+        return branch_scheme_table.value(column, row_index) if column in scheme_columns else None
+
+    scheme_rows = tuple(
+        (
+            row_index,
+            scheme_value("asym_id", row_index), scheme_value("entity_id", row_index),
+            scheme_value("mon_id", row_index), scheme_value("num", row_index),
+            scheme_value("pdb_asym_id", row_index), scheme_value("pdb_mon_id", row_index),
+            scheme_value("pdb_seq_num", row_index), scheme_value("pdb_ins_code", row_index),
+        )
+        for row_index in range(branch_scheme_table.row_count)
+    )
+    scheme_has_insertion = "pdb_ins_code" in scheme_columns
+
+    atom_site_table = categories.get("_atom_site")
+    auth_comp_column: Optional[Tuple[Optional[str], ...]] = None
+    if atom_site_table is not None and "auth_comp_id" in atom_site_table.columns:
+        auth_comp_column = atom_site_table.columns["auth_comp_id"]
+
+    for ordinal, atom in branched_atoms:
+        context = (
+            f"retained branched atom ordinal={ordinal} (atom_id={atom.atom_id!r}, "
+            f"label_asym_id={atom.label_asym_id!r}, entity_id={atom.entity_id!r}, "
+            f"label_comp_id={atom.ccd!r}, auth_asym_id={atom.auth_asym_id!r}, "
+            f"auth_seq_id={atom.auth_seq_id!r}, insertion_token={atom.insertion_token!r})"
+        )
+        if atom.auth_seq_id is None:
+            raise MaterializationExecutionError(
+                "INVALID_CIF",
+                f"{context} has no auth_seq_id to locate its _pdbx_branch_scheme.pdb_seq_num row",
+                phase="plan",
+            )
+        if not scheme_has_insertion and atom.insertion_token is not None:
+            raise MaterializationExecutionError(
+                "INVALID_CIF",
+                f"{context} carries an insertion code but '_pdbx_branch_scheme' declares no pdb_ins_code "
+                "to locate it",
+                phase="plan",
+            )
+        auth_comp_id: Optional[str] = None
+        if auth_comp_column is not None and ordinal < len(auth_comp_column):
+            auth_comp_id = auth_comp_column[ordinal]
+
+        located = tuple(
+            row for row in scheme_rows
+            if row[1] == atom.label_asym_id and row[2] == atom.entity_id
+            and row[7] is not None and row[7] == atom.auth_seq_id
+            and (row[5] is None or row[5] == atom.auth_asym_id)
+            and (not scheme_has_insertion or row[8] == atom.insertion_token)
+        )
+        if not located:
+            raise MaterializationExecutionError(
+                "INVALID_CIF",
+                f"{context} matches no '_pdbx_branch_scheme' row by asym_id/entity_id/pdb_seq_num"
+                "/pdb_asym_id/pdb_ins_code",
+                phase="plan",
+            )
+        matching = tuple(
+            row for row in located
+            if row[3] == atom.ccd and (row[6] is None or auth_comp_id is None or row[6] == auth_comp_id)
+        )
+        if not matching:
+            raise MaterializationExecutionError(
+                "INVALID_CIF",
+                f"{context} (auth_comp_id={auth_comp_id!r}) contradicts the component declared by its "
+                f"'_pdbx_branch_scheme' row(s) {[(row[0], row[3], row[6]) for row in located]!r}",
+                phase="plan",
+            )
+        keys = frozenset((row[2], row[4], row[3]) for row in matching)
+        if len(keys) != 1:
+            raise MaterializationExecutionError(
+                "INVALID_CIF",
+                f"{context} maps ambiguously to branch-list keys {sorted(keys, key=repr)!r}; "
+                "no first-match choice is made",
+                phase="plan",
+            )
+        (key,) = keys
+        if key not in valid_branch_list_triples:
+            raise MaterializationExecutionError(
+                "INVALID_CIF",
+                f"{context} maps to (entity_id,num,mon_id)={key!r}, which no "
+                "_pdbx_entity_branch_list(entity_id,num,comp_id) row declares",
+                phase="plan",
+            )
 
 
 def compute_category_decisions(
@@ -4295,6 +4465,12 @@ def compute_category_decisions(
                         "any _pdbx_entity_branch_list(entity_id,num,comp_id) row",
                         phase="plan",
                     )
+        if branch_scheme_table is not None:
+            _validate_retained_branched_atoms_against_scheme(
+                categories=categories, branch_scheme_table=branch_scheme_table,
+                valid_branch_list_triples=valid_branch_list_triples,
+                kept_atom_ordinals=kept_atom_ordinals, atoms_by_ordinal=atoms_by_ordinal,
+            )
     elif branch_link_table is not None or branch_scheme_table is not None:
         raise MaterializationExecutionError(
             "INVALID_CIF",

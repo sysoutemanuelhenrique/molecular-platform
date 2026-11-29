@@ -1433,12 +1433,29 @@ def _build_atom_observations(
                 "INVALID_CIF",
                 f"_atom_site row {row_index} entity_id={entity_id!r} has no matching _entity.id",
             )
+        # FR-02 (focal residual corrections 20261129, MAJOR-7): Section 6
+        # refuses an occurrence that cannot be distinguished - with
+        # neither a real label_seq_id nor a real auth_seq_id there is no
+        # residue identity at all. Guarded here, before the pure
+        # `rm.OccurrenceIdentity` model would raise its own (correct)
+        # pydantic ValidationError, so the public boundary reports the
+        # frozen INVALID_CIF/plan taxonomy instead of an untyped escape.
+        # Only real CIF nulls count: a quoted '?'/'.' is a genuine token
+        # (`_decoded_token` keeps it non-null) and is never collapsed here.
+        label_seq_id = get("label_seq_id")
+        auth_seq_id = get("auth_seq_id")
+        if label_seq_id is None and auth_seq_id is None:
+            raise MaterializationAdapterError(
+                "INVALID_CIF",
+                f"_atom_site row {row_index} has neither a label_seq_id nor an auth_seq_id; "
+                "its occurrence cannot be distinguished (Section 6)",
+            )
 
         atoms.append(
             rm.AtomObservation(
                 ordinal=row_index, atom_id=atom_id, model=model, label_asym_id=label_asym_id, entity_id=entity_id,
-                entity_type=entity_type, ccd=ccd, label_seq_id=get("label_seq_id"), auth_asym_id=get("auth_asym_id"),
-                auth_seq_id=get("auth_seq_id"), insertion_token=get("pdbx_pdb_ins_code"),
+                entity_type=entity_type, ccd=ccd, label_seq_id=label_seq_id, auth_asym_id=get("auth_asym_id"),
+                auth_seq_id=auth_seq_id, insertion_token=get("pdbx_pdb_ins_code"),
                 label_atom_id=get("label_atom_id"), altloc=get("label_alt_id"),
             )
         )
