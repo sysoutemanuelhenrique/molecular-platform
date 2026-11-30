@@ -32,6 +32,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Dict, FrozenSet, List, NamedTuple, Optional, Tuple
 
+from pydantic import ValidationError as _PydanticValidationError
+
 gemmi = None  # type: ignore[assignment]  # populated lazily by `_ensure_gemmi_imported()`, never at module load
 _GEMMI_IMPORT_ERROR: Optional[ImportError] = None
 _GEMMI_IMPORT_ATTEMPTED = False
@@ -1451,14 +1453,28 @@ def _build_atom_observations(
                 "its occurrence cannot be distinguished (Section 6)",
             )
 
-        atoms.append(
-            rm.AtomObservation(
+        # R-EMPTY (adapter validation error correction 20261129, MAJOR-7):
+        # a real token the frozen NativeId type already refuses (SCHEMAS
+        # Section 1 - e.g. a quoted empty '' label_comp_id) is rejected by
+        # the `rm.AtomObservation` model itself. Only that constructor's
+        # pydantic ValidationError is translated here into the existing
+        # adapter error, so the public boundary reports INVALID_CIF/plan.
+        # Fixed bounded message (row index only): never the validation
+        # dump or raw CIF values; the full cause is kept on `__cause__`.
+        try:
+            atom = rm.AtomObservation(
                 ordinal=row_index, atom_id=atom_id, model=model, label_asym_id=label_asym_id, entity_id=entity_id,
                 entity_type=entity_type, ccd=ccd, label_seq_id=label_seq_id, auth_asym_id=get("auth_asym_id"),
                 auth_seq_id=auth_seq_id, insertion_token=get("pdbx_pdb_ins_code"),
                 label_atom_id=get("label_atom_id"), altloc=get("label_alt_id"),
             )
-        )
+        except _PydanticValidationError as error:
+            raise MaterializationAdapterError(
+                "INVALID_CIF",
+                f"_atom_site row {row_index} has a token refused by the atom observation model "
+                "(Section 6 / SCHEMAS Section 1)",
+            ) from error
+        atoms.append(atom)
     return tuple(atoms)
 
 

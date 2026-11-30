@@ -2756,3 +2756,83 @@ def test_fr04_seven_native_pairs_have_distinct_plan_keys():  # FR-04: pairs diff
     assert len({g["raw_sha256"] for g in _FR04_GOLDENS.values()}) == 7
     for scenario, golden in _FR04_GOLDENS.items():
         assert golden["raw_sha256"] == hashlib.sha256(_fr04_raw_text(scenario).encode("utf-8")).hexdigest()
+
+
+# ==========================================================================
+# Increment 021 CP2 - adapter validation error correction (task
+# 021-CHECKPOINT2-ADAPTER-VALIDATION-ERROR-CORRECTION, R-EMPTY / MAJOR-7,
+# 29/11/2026): a real token the frozen NativeId type already refuses
+# (SCHEMAS Section 1 - non-empty) is still refused, but now through the
+# frozen INVALID_CIF/plan taxonomy instead of an untyped pydantic escape.
+# Real public `materialize_receptor_cif021`, real Gemmi 0.7.5, literal
+# minimal CIF mutated only in memory.
+# ==========================================================================
+
+_REMPTY_ATOM1 = "ATOM 1 C CA . ALA A E1 1 A 1 ? 1"
+_REMPTY_MESSAGE = (
+    "_atom_site row 0 has a token refused by the atom observation model (Section 6 / SCHEMAS Section 1)"
+)
+
+
+@pytest.mark.parametrize(
+    "row,field",
+    [
+        ("ATOM 1 C CA . '' A E1 1 A 1 ? 1", "ccd"),  # original: label_comp_id single-quoted empty
+        ('ATOM 1 C CA . "" A E1 1 A 1 ? 1', "ccd"),  # label_comp_id double-quoted empty
+        ("ATOM 1 C CA . ALA '' E1 1 A 1 ? 1", "label_asym_id"),  # representative required NativeId
+        ("ATOM 1 C CA . ALA A E1 1 '' 1 ? 1", "auth_asym_id"),  # representative optional NativeId
+    ],
+    ids=["label_comp_id-single", "label_comp_id-double", "label_asym_id-single", "auth_asym_id-single"],
+)
+def test_rempty_quoted_empty_native_id_is_typed_invalid_cif_plan(row, field):  # R-EMPTY / MAJOR-7
+    from pydantic import ValidationError as PydanticValidationError
+
+    error = _fr_refusal(_fr_sub(_REMPTY_ATOM1, row))
+    assert type(error) is MaterializationExecutionError
+    assert not isinstance(error, PydanticValidationError)
+    assert error.code == "INVALID_CIF"
+    assert error.phase == "plan"
+    adapter_error = error.__cause__
+    assert type(adapter_error) is MaterializationAdapterError
+    assert adapter_error.code == "INVALID_CIF"
+    validation_error = adapter_error.__cause__
+    assert isinstance(validation_error, PydanticValidationError)
+    assert [entry["loc"] for entry in validation_error.errors()] == [(field,)]
+    # Fixed, bounded public message: never the pydantic dump or CIF values.
+    assert str(error) == _REMPTY_MESSAGE
+    assert str(adapter_error) == _REMPTY_MESSAGE
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        _REMPTY_ATOM1,  # unchanged baseline
+        "ATOM 1 C CA . 'ALA' A E1 1 A 1 ? 1",  # quoted non-empty label_comp_id
+        'ATOM 1 C CA . ALA A E1 1 "A" 1 ? 1',  # quoted non-empty auth_asym_id
+    ],
+    ids=["baseline", "label_comp_id-quoted-nonempty", "auth_asym_id-quoted-nonempty"],
+)
+def test_rempty_nonempty_native_ids_still_accepted(row):  # R-EMPTY controls
+    result = _materialize_mutated_minimal_cif(_fr_sub(_REMPTY_ATOM1, row))
+    assert {d.atom_id: d for d in result.plan.atom_decisions}["1"].retained is True
+
+
+@pytest.mark.parametrize("exception_cls", [KeyboardInterrupt, SystemExit, RuntimeError])
+def test_rempty_translation_is_validation_error_only(monkeypatch, exception_cls):  # R-EMPTY narrowness
+    # Only pydantic.ValidationError at the AtomObservation constructor is
+    # translated; interruptions and any other exception propagate as the
+    # exact same instance (no broad except Exception/BaseException).
+    import molecular.receptor_materialization as rm
+
+    injected = exception_cls(7) if exception_cls is SystemExit else exception_cls()
+
+    def raiser(*args, **kwargs):
+        raise injected
+
+    monkeypatch.setattr(rm, "AtomObservation", raiser)
+    try:
+        _materialize_mutated_minimal_cif(_MINIMAL_CIF)
+    except BaseException as caught:  # noqa: B036 - deliberately asserting identity
+        assert caught is injected
+    else:
+        pytest.fail(f"expected {exception_cls.__name__} to propagate")
