@@ -1721,6 +1721,20 @@ def _verify_output_reparse(
                     )
 
 
+class _MaterializationPipelineOutput(NamedTuple):
+    """Private carrier of the one shared CP2 pipeline run (Increment 021
+    CP3 additive audit bridge, brief Section 2.1). `result` is exactly the
+    approved CP2 `MaterializationAdapterResult`; `dom` is the single source
+    DOM already parsed from `raw_bytes` (never reparsed); `atoms` are the
+    real `rm.AtomObservation` rows built from that same DOM. Never crosses
+    this module's public boundary - the bridge entry point below copies
+    out only plain Python values (str/None and pure `rm` DTOs)."""
+
+    result: MaterializationAdapterResult
+    dom: ParsedCifDom021
+    atoms: Tuple["rm.AtomObservation", ...]
+
+
 def materialize_receptor_cif021(
     *,
     source_context: "rm.SourceContext",
@@ -1749,7 +1763,29 @@ def materialize_receptor_cif021(
     when absent" requirement is satisfied by `_require_engine_available()`
     below, called first, before the version-pin check or anything else
     that would otherwise touch a
-    `None` `gemmi` with a raw `AttributeError`."""
+    `None` `gemmi` with a raw `AttributeError`.
+
+    Increment 021 CP3 (additive audit bridge, brief Section 2.1): the body
+    now lives in `_materialize_receptor_cif021_pipeline`, shared verbatim
+    with `materialize_receptor_cif021_with_audit`; this function's
+    signature, return shape, values, bytes and refusals are unchanged."""
+
+    return _materialize_receptor_cif021_pipeline(
+        source_context=source_context, resolved_selection=resolved_selection,
+        unaddressed_components=unaddressed_components, raw_bytes=raw_bytes,
+    ).result
+
+
+def _materialize_receptor_cif021_pipeline(
+    *,
+    source_context: "rm.SourceContext",
+    resolved_selection: "rm.ResolvedReceptorSelection",
+    unaddressed_components: "rm.UnaddressedComponentsPolicy",
+    raw_bytes: bytes,
+) -> _MaterializationPipelineOutput:
+    """The single, private CP2 pipeline (moved unchanged from
+    `materialize_receptor_cif021`, CP3 bridge). Parses `raw_bytes` exactly
+    once; both public entry points call this and nothing else."""
 
     _require_engine_available()
     if gemmi.__version__ != rm.ENGINE_VERSION:
@@ -1883,4 +1919,72 @@ def materialize_receptor_cif021(
         output_categories=output_categories, reparsed=reparsed,
     )
 
-    return MaterializationAdapterResult(plan=plan, output_bytes=output_bytes, reparsed=reparsed)
+    return _MaterializationPipelineOutput(
+        result=MaterializationAdapterResult(plan=plan, output_bytes=output_bytes, reparsed=reparsed),
+        dom=dom,
+        atoms=atoms,
+    )
+
+
+# --------------------------------------------------------------------------
+# Increment 021, Checkpoint 3: restricted additive audit bridge (brief
+# Section 2.1, owner authorization 2026-12-08). The approved CP2 result
+# carries neither the ORIGINAL `_entry.id` token (the reparsed output only
+# has the generated `tbmp_<plan_key>`) nor the per-atom source observations
+# the CP3 audit needs for `OccurrenceAudit`. Both are read here from the
+# SAME DOM the shared pipeline already parsed - never by reopening or
+# reparsing RAW, never by a regex over CIF text in the service. No Gemmi
+# object crosses this boundary; nothing here enters an identity envelope
+# beyond the frozen fields.
+# --------------------------------------------------------------------------
+
+
+class MaterializationAuditBridgeResult(NamedTuple):
+    """CP3 audit companion. `adapter_result` is the exact approved CP2
+    `MaterializationAdapterResult` (same plan/bytes/reparse as
+    `materialize_receptor_cif021` for the same inputs). `source_entry_id`
+    is the RAW `_entry.id` token exactly as the source DOM holds it
+    (quoting preserved - SCHEMAS Token), or `None` when the category or
+    column is absent or the cell is a bare CIF null. `atom_observations`
+    are the pure `rm.AtomObservation` rows, in source ordinal order, that
+    the planner consumed."""
+
+    adapter_result: MaterializationAdapterResult
+    source_entry_id: Optional[str]
+    atom_observations: Tuple["rm.AtomObservation", ...]
+
+
+def _source_entry_token(dom: ParsedCifDom021) -> Optional[str]:
+    """The original `_entry.id` raw token from the already-parsed source
+    DOM. The CP2 catalogue engine has already refused a source with more
+    than one `_entry` row before this is ever reached, so row 0 is the
+    only row. A bare `.`/`?` is a real CIF null (`None`); a quoted one is a
+    genuine token and is kept with its quotes."""
+
+    entry = dom.categories.get("entry")
+    if entry is None or entry.row_count < 1:
+        return None
+    return raw_cif_null_to_optional_str(entry.get(0, "id"))
+
+
+def materialize_receptor_cif021_with_audit(
+    *,
+    source_context: "rm.SourceContext",
+    resolved_selection: "rm.ResolvedReceptorSelection",
+    unaddressed_components: "rm.UnaddressedComponentsPolicy",
+    raw_bytes: bytes,
+) -> MaterializationAuditBridgeResult:
+    """Additive CP3 entry point: runs the one shared CP2 pipeline once
+    (identical checks, refusals and outputs to `materialize_receptor_cif021`)
+    and additionally returns the original entry token and the source atom
+    observations from that same single parse."""
+
+    output = _materialize_receptor_cif021_pipeline(
+        source_context=source_context, resolved_selection=resolved_selection,
+        unaddressed_components=unaddressed_components, raw_bytes=raw_bytes,
+    )
+    return MaterializationAuditBridgeResult(
+        adapter_result=output.result,
+        source_entry_id=_source_entry_token(output.dom),
+        atom_observations=tuple(output.atoms),
+    )

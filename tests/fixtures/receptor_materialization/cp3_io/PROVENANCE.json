@@ -1,0 +1,20 @@
+{
+  "fixture_set": "cp3_io",
+  "checkpoint": "Increment 021 Checkpoint 3 (storage/registry/service I/O tests)",
+  "nature": "synthetic, controlled test input; NOT a PDB deposition and never presented as one",
+  "files": {
+    "two_chain_metalc.cif": {
+      "role": "synthetic two-polymer mmCIF with one disulf and one metalc connection, used to exercise a non-empty X (chain complement) acknowledgement and a whole-partner metalc omission through the real 020 inspect/declare/resolve flow and the real CP2 Gemmi kernel",
+      "sha256": "4cb631de30d66330e2498756b07909622bb1c646963a2b5f456dbf3c2fcf2ca6",
+      "size_bytes": 2143,
+      "lineage": "byte-identical copy of the `_MINIMAL_CIF` literal in tests/test_receptor_parsing.py at code commit 856bcc5ac377f619febf7fc58643b50506303ef1 (the CP2 adapter's own synthetic fixture), written to a file so the CP3 service can capture it as a real RAW artifact under inputs/proteins/<id>/",
+      "edits": "none relative to that literal"
+    }
+  },
+  "also_used_read_only": {
+    "../3dg1/3DG1_trimmed.cif": {
+      "sha256": "49926dfc5f524634bcc8e5c7b23aba352ce0ac32431f3621b02e022b267ebf58",
+      "note": "existing CP2 real-deposition derivative (see ../3dg1/PROVENANCE.json); read only, never rewritten by CP3"
+    }
+  }
+}

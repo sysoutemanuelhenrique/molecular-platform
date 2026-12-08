@@ -2836,3 +2836,165 @@ def test_rempty_translation_is_validation_error_only(monkeypatch, exception_cls)
         assert caught is injected
     else:
         pytest.fail(f"expected {exception_cls.__name__} to propagate")
+
+
+# ==========================================================================
+# Increment 021, Checkpoint 3: restricted additive audit bridge
+# (`materialize_receptor_cif021_with_audit`, brief Section 2.1). Real Gemmi
+# 0.7.5 only. Proves: the approved CP2 entry point keeps its signature,
+# return shape, values, bytes and refusals; old and new share one pipeline
+# with a single RAW parse; the ORIGINAL `_entry.id` token is distinguished
+# from the generated `tbmp_<plan_key>`; nothing Gemmi crosses the boundary.
+# ==========================================================================
+
+import inspect as _inspect
+
+import molecular.receptor_parsing as _receptor_parsing_module
+from molecular.receptor_materialization import AtomObservation as _AtomObservation
+from molecular.receptor_parsing import (
+    MaterializationAdapterResult,
+    MaterializationAuditBridgeResult,
+    materialize_receptor_cif021_with_audit,
+)
+
+
+def _bridge_kwargs(text: str = None):
+    raw_bytes = (_MINIMAL_CIF if text is None else text).encode("utf-8")
+    source_context = _cp2_source_context().model_copy(update={
+        "raw_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "raw_size_bytes": len(raw_bytes),
+    })
+    return dict(
+        source_context=source_context, resolved_selection=_cp2_resolution(),
+        unaddressed_components="preserve", raw_bytes=raw_bytes,
+    )
+
+
+def test_cp3_bridge_approved_entry_point_signature_and_shape_unchanged():
+    signature = _inspect.signature(materialize_receptor_cif021)
+    assert list(signature.parameters) == ["source_context", "resolved_selection", "unaddressed_components", "raw_bytes"]
+    assert all(p.kind is _inspect.Parameter.KEYWORD_ONLY for p in signature.parameters.values())
+    assert MaterializationAdapterResult._fields == ("plan", "output_bytes", "reparsed")
+    assert MaterializationAuditBridgeResult._fields == ("adapter_result", "source_entry_id", "atom_observations")
+
+
+def test_cp3_bridge_equivalent_to_approved_cp2_result_minimal():
+    old = materialize_receptor_cif021(**_bridge_kwargs())
+    new = materialize_receptor_cif021_with_audit(**_bridge_kwargs())
+    assert isinstance(old, MaterializationAdapterResult)
+    assert new.adapter_result.plan == old.plan
+    assert new.adapter_result.plan.plan_key == old.plan.plan_key
+    assert new.adapter_result.output_bytes == old.output_bytes
+    assert new.adapter_result.reparsed == old.reparsed
+
+
+def test_cp3_bridge_equivalent_to_approved_cp2_result_real_3dg1(monkeypatch):
+    captured = {}
+    original = _receptor_parsing_module.materialize_receptor_cif021
+
+    def spy(**kwargs):
+        captured.update(kwargs)
+        return original(**kwargs)
+
+    monkeypatch.setitem(globals(), "materialize_receptor_cif021", spy)
+    raw_bytes = _real_fixture_bytes("3dg1", "3DG1_trimmed.cif")
+    old = _real_fixture_materialize(
+        pdbid="3DG1", raw_bytes=raw_bytes, resolved_model=1,
+        resolved_chains=(ResolvedChainSelection(label_asym_id="A", label_entity_id="1", model_number=1),),
+    )
+    new = materialize_receptor_cif021_with_audit(**captured)
+    assert new.adapter_result == old
+    assert new.source_entry_id == "3DG1"
+    assert len(new.atom_observations) == len(old.plan.atom_decisions) == 41
+
+
+def test_cp3_bridge_parses_raw_once_like_the_approved_path(monkeypatch):
+    calls = []
+    original = _receptor_parsing_module.parse_receptor_cif_dom021
+
+    def counting(data):
+        calls.append(data)
+        return original(data)
+
+    monkeypatch.setattr(_receptor_parsing_module, "parse_receptor_cif_dom021", counting)
+    kwargs = _bridge_kwargs()
+    materialize_receptor_cif021(**kwargs)
+    old_calls = list(calls)
+    calls.clear()
+    result = materialize_receptor_cif021_with_audit(**kwargs)
+    assert [c == kwargs["raw_bytes"] for c in old_calls] == [True, False]
+    assert [c == kwargs["raw_bytes"] for c in calls] == [True, False]  # RAW once, then only the output reparse
+    assert calls[1] == result.adapter_result.output_bytes
+
+
+def test_cp3_bridge_original_entry_token_distinct_from_generated_entry():
+    result = materialize_receptor_cif021_with_audit(**_bridge_kwargs())
+    plan_key = result.adapter_result.plan.plan_key
+    assert result.source_entry_id == "5XYZ"
+    generated = result.adapter_result.reparsed.categories["entry"].get(0, "id")
+    assert generated == f"tbmp_{plan_key}" != result.source_entry_id
+
+
+@pytest.mark.parametrize(
+    "replacement,expected",
+    [("_entry.id 5XYZ", "5XYZ"), ("_entry.id '5XYZ'", "'5XYZ'"), ("", None)],
+    ids=["bare", "quoted-kept-as-raw-token", "absent-category"],
+)
+def test_cp3_bridge_entry_token_raw_form(replacement, expected):
+    text = _MINIMAL_CIF.replace("_entry.id 5XYZ", replacement, 1)
+    result = materialize_receptor_cif021_with_audit(**_bridge_kwargs(text))
+    assert result.source_entry_id == expected
+    assert result.adapter_result == materialize_receptor_cif021(**_bridge_kwargs(text))
+
+
+@pytest.mark.parametrize("null_token", ["?", "."])
+def test_cp3_bridge_null_entry_id_refused_identically_never_reaches_audit(null_token):
+    # The approved CP2 catalogue refuses a present `_entry` with a null key;
+    # the bridge never turns that into source_entry_id=None.
+    text = _MINIMAL_CIF.replace("_entry.id 5XYZ", f"_entry.id {null_token}", 1)
+    with pytest.raises(MaterializationExecutionError) as old:
+        materialize_receptor_cif021(**_bridge_kwargs(text))
+    with pytest.raises(MaterializationExecutionError) as new:
+        materialize_receptor_cif021_with_audit(**_bridge_kwargs(text))
+    assert (new.value.code, new.value.phase, str(new.value)) == (old.value.code, old.value.phase, str(old.value))
+
+
+def test_cp3_bridge_observations_are_pure_dtos_aligned_with_decisions():
+    result = materialize_receptor_cif021_with_audit(**_bridge_kwargs())
+    decisions = result.adapter_result.plan.atom_decisions
+    assert all(type(atom) is _AtomObservation for atom in result.atom_observations)
+    assert [(a.ordinal, a.atom_id) for a in result.atom_observations] == [(d.ordinal, d.atom_id) for d in decisions]
+    assert isinstance(result.atom_observations, tuple)
+    for value in (result.source_entry_id, *result.atom_observations):
+        assert "gemmi" not in type(value).__module__
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        ("1 1.000 2.000 3.000 1.00 10.00", "1 '1.000' 2.000 3.000 1.00 10.00"),
+        ("data_5XYZ", "data_5XYZ\nsave_frame\n_x.y 1\nsave_"),
+        ("conn2 metalc A CYS 2 SG 1_555 B MET 1 SD 1_555", "conn2 metalc A CYS 2 SG 2_555 B MET 1 SD 1_555"),
+    ],
+    ids=["quoted-coordinate", "save-frame", "symmetry"],
+)
+def test_cp3_bridge_refusals_identical_to_approved_path(mutation):
+    text = _MINIMAL_CIF.replace(mutation[0], mutation[1], 1)
+    assert text != _MINIMAL_CIF
+    with pytest.raises(MaterializationExecutionError) as old:
+        materialize_receptor_cif021(**_bridge_kwargs(text))
+    with pytest.raises(MaterializationExecutionError) as new:
+        materialize_receptor_cif021_with_audit(**_bridge_kwargs(text))
+    assert (type(new.value), new.value.code, new.value.phase, str(new.value)) == (
+        type(old.value), old.value.code, old.value.phase, str(old.value),
+    )
+
+
+def test_cp3_bridge_checksum_refusal_identical_to_approved_path():
+    kwargs = _bridge_kwargs()
+    kwargs["raw_bytes"] = kwargs["raw_bytes"].replace(b"Doe", b"Roe")
+    with pytest.raises(MaterializationConfigurationError) as old:
+        materialize_receptor_cif021(**kwargs)
+    with pytest.raises(MaterializationConfigurationError) as new:
+        materialize_receptor_cif021_with_audit(**kwargs)
+    assert (new.value.code, new.value.phase, str(new.value)) == (old.value.code, old.value.phase, str(old.value))
